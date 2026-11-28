@@ -74,3 +74,8 @@
 .plain {
     color: var(--color-text-secondary);
 }
+
+/* Wrap between parts, never inside one ("4 approved" stays on one line). */
+.part {
+    white-space: nowrap;
+}
