@@ -256,7 +256,7 @@ an ExtractionAttempt row with the prompt, raw response, tokens and outcome.
 ## API
 
 Express 5, zod on every input (schemas from `@app/contracts`, shared with the UI). Errors look like
-`{"error": "<snake_case_code>", "detail": "<human text>"}` and come from `AppError(code, status, detail)` through one
+`{"error": "<snake_case_code>", "detail": "<human text>"}` and come from `AppError(code, detail)` (status from the contract's `ERROR_STATUS`) through one
 error handler.
 
 | endpoint                       | request                                                      | response                                                            | errors                                                                          |
@@ -297,6 +297,14 @@ same `latest` and the current version's `progress`.
 }
 ```
 
+Reviews (`core/modules/reviews`):
+
+- A correction goes through the field type's normaliser (shared with LLM output). Money without a currency keeps the
+  extracted value's currency ("1,990" on a EUR value -> `{amount: "1990.00", currency: "EUR"}`), else USD.
+- A note is kept only on corrections. Reviews are append-only; the latest wins, earlier ones stay as history.
+- The "is this the current version" check runs under the document row lock, the same lock the worker's commit takes:
+  a review that lands before a newer version commits is carried over to it, one that lands after gets 409.
+
 Error codes (they live in `contracts/errors.ts` and the UI maps each one to friendly text):
 
 - `validation_failed` 422, `invalid_correction` 422
@@ -314,6 +322,17 @@ Notes:
 - Gaps can be reviewed. correct = a person fills in the value, approve = confirmed it's not in the doc.
 - Corrections go through the same normaliser as LLM output, so "$1,985" becomes `{amount: "1985.00", currency: "USD"}`.
 - Next rewrites `/api/*` to the API, so there's no CORS setup.
+- Enqueue happens after the commit and is bounded (2 s, then the upload still returns 202): while Redis is down the
+  version just stays `queued` and the reconciler re-adds it. A failed enqueue is logged, never returned to the client.
+- New version, retry and the worker's commit take `SELECT ... FOR UPDATE` on the document row, so two retries at once
+  give one 202 and one 409, and a new upload can't interleave with a commit.
+- Retry clears the error and sets the version back to queued but never resets `attempts`: it's the fencing token and
+  the attempt rows' number, so it only goes up (a reset would let a stale run's token match the new run's). The cost:
+  after a retry, a crash that expires the lease gives up at once instead of getting MAX_ATTEMPTS more tries. A person
+  can always retry again.
+- `GET /documents/:id/progress` reports the current version; before anything is extracted it returns zeros for the
+  latest version.
+- Uploads get a uuid id; the title defaults to the file name ("invoice-001.pdf" -> "invoice 001").
 
 ## Version lifecycle
 
@@ -438,12 +457,22 @@ System prompt, roughly:
 You extract fields from a document for human review.
 1. Return exactly one entry per requested field.
 2. Only use values explicitly stated in the document. Don't compute, infer, convert or guess.
-3. evidence = the shortest passage copied exactly from the document that states the value,
-   including its label ("Total Due: $5,230.29", not "$5,230.29"). Don't fix typos or spacing.
+3. evidence = one contiguous passage copied character for character from the document that states the value,
+   including its label when the label is next to it ("Total Due: $5,230.29", not "$5,230.29"). Never reword,
+   reorder, shorten or join separate parts. Don't fix typos, casing or spacing.
 4. If the field isn't stated: found=false, value=null, evidence=null, gap_reason=why.
 5. Formats: date YYYY-MM-DD, money as a plain number "5230.29" + currency, percent "4.2", number "24".
 6. Pick the value the field asks for, not a nearby one (subtotal isn't total, last quarter isn't this quarter).
 ```
+
+Rule 3 was tightened after the first real run: asked for "the shortest passage ... including its label", Gemini
+quoted the lease's deposit as "security deposit of $3,525.00" (the text says "the sum of $3,525.00 as a security
+deposit"). Validation turned it into an EVIDENCE_NOT_FOUND gap, as designed, but the prompt now spells out "contiguous,
+character for character, never reorder", with that example. The adapters' smoke test (only runs with
+GEMINI_API_KEY set) checks the lease comes back with no gaps.
+
+Model: `gemini-3.5-flash-lite` by default (`GEMINI_MODEL`). `gemini-3.8-flash` answered 503 "high demand" on every
+try while this was built; Flash-Lite is Google's recommendation for document extraction and structured JSON anyway.
 
 User message = field list with a one line description each, then the text inside `<document>...</document>`. Save the
 request and raw response on the attempt before validating.
@@ -666,5 +695,6 @@ so none of this needs a key.
 | 12 | fake LLM throws -> failed with error, retry -> extracted                          | integration |
 | 13 | new version while the old one is extracting -> old superseded, its commit dropped | integration |
 
-Integration tests use a separate compose file (postgres + redis on other ports) or Testcontainers. Migrate once,
-truncate between tests. `test` is wired in turbo.json so `pnpm turbo test` runs everything.
+Integration tests use their own database (`lomi-pdf-extractor-test`) on the compose postgres, created and migrated
+once by `prepareTestDatabase()` from `@app/db/testing`, and truncated between tests. No second compose file or
+Testcontainers: one postgres, two databases. `test` is wired in turbo.json so `pnpm turbo test` runs everything.

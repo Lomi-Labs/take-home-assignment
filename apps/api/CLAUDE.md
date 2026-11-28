@@ -26,7 +26,7 @@ packages/core/src/
 │   ├── extraction/         claim, parse, prompt, validate, fenced commit, reconcile
 │   │   ├── service.ts
 │   │   ├── repository.ts
-│   │   ├── ports.ts        LlmClient, PdfParser, Clock
+│   │   ├── ports.ts        LlmClient, PdfParser (leases use the database clock, so no Clock port)
 │   │   ├── prompt.ts       system prompt + response schema (pure)
 │   │   ├── validate.ts     evidence + value checks -> value or gap (pure)
 │   │   ├── (normalisers)   live in @app/contracts (normalise.ts) so the UI can preview corrections
@@ -34,15 +34,16 @@ packages/core/src/
 │   │   └── ...             errors.ts, constants.ts, index.ts
 │   └── reviews/            approve / correct, review state, copying reviews on carry-over
 └── shared/
-    ├── app-error.ts        AppError(code, status, detail)
+    ├── app-error.ts        AppError(code, detail); status from contracts ERROR_STATUS
     ├── db.ts               DbClient type (client or transaction), withTx helper
     └── actor.ts            SYSTEM_USER_ID re-export, Actor type
 
-packages/adapters/src/
-├── gemini/llm-client.ts    LlmClient on @google/genai (structured output, temperature 0, timeout)
-├── unpdf/pdf-parser.ts     PdfParser on unpdf
-├── bullmq/job-queue.ts     JobQueue producer (jobId = versionId)
-└── fakes/                  FakeLlmClient (scripted responses), InMemoryJobQueue, FixedClock. Tests only.
+packages/adapters/src/      one entry point per integration, so each app bundles only what it uses
+├── gemini/                 @app/adapters/gemini: LlmClient on @google/genai (JSON Schema output, temperature 0, 60 s)
+├── unpdf/                  @app/adapters/unpdf: PdfParser on unpdf
+├── bullmq/                 @app/adapters/bullmq: JobQueue producer (jobId = versionId) + queue name
+└── fakes/                  @app/adapters/fakes: FakeLlmClient (scripted responses), InMemoryJobQueue. Tests only.
+                            The api imports only bullmq: it can't reach the LLM or the PDF parser even by accident.
 
 packages/db/
 ├── prisma/schema.prisma    snake_case via @map / @@map, audit columns on every model
@@ -156,12 +157,13 @@ tests.
 - Status codes are deliberate: 202 accepted for async work, 201 create, 404 not found, 409 conflict (wrong state, old
   version), 413 file too large, 415 not a PDF, 422 validation.
 - Every response is parsed through its contracts schema before sending. Never send a Prisma object or an ad-hoc object.
-- Errors are always `{"error": "<snake_case_code>", "detail": "<human text>"}` via `AppError(code, status, detail)` and
+- Errors are always `{"error": "<snake_case_code>", "detail": "<human text>"}` via `AppError(code, detail)` and
   the global error handler. Codes live in `contracts/errors.ts` and are part of the API contract; the UI maps them to
   friendly text. Unknown errors become `internal_error` (500) with a generic detail; the real error goes to the log.
 - Express 5 forwards rejected promises to the error handler, so routers don't wrap handlers in try/catch.
-- Validation: `validate({ params, query, body })` middleware with contracts schemas; failures are 422
-  `validation_failed`.
+- Validation: `validated(req, { params, query, body })` (`middleware/validate.ts`) parses each part with its
+  contracts schema inside the handler and returns typed values; failures are 422 `validation_failed`. Uploads go through
+  `uploadPdf` (multer, memory storage, 10 MB, one `file` field) and `uploadedFile(req)`.
 
 ## Security
 
@@ -178,8 +180,12 @@ tests.
 - Vitest everywhere. `*.test.ts` beside the file for unit tests; `test/integration/` per app for the rest.
 - Unit: pure extraction logic (validate, normalise, diff, prompt) and services with fake repositories/ports. Use the
   fixtures' real parsed text and the expected values in `LLD.md`.
-- Integration: `apps/api` with supertest against a real local Postgres + Redis (compose `test` profile, separate
-  database). Truncate tables between tests. Worker tests run the processor with `FakeLlmClient`.
+- Fixtures for tests: `@app/core/testing` has the fixtures' parsed text, the correct model answers and
+  `correctAnswerFor` (a scripted model); `@app/adapters/fakes` has `FakeLlmClient` and `InMemoryJobQueue`.
+- Integration: supertest against a real local Postgres + Redis. Tests use their own database,
+  `lomi-pdf-extractor-test`, on the compose postgres: a Vitest globalSetup calls `prepareTestDatabase()` from
+  `@app/db/testing` (creates it if missing, runs `migrate deploy`), and `truncateAll(db)` runs between tests. Needs
+  `docker compose up -d postgres redis`. Worker tests run the processor with `FakeLlmClient`.
 - Never call Gemini in tests. One optional smoke test runs only when `GEMINI_API_KEY` is set.
 - Every endpoint: success + each error code it can return. The guarantees in the brief each get a test (instant upload,
   no duplicate values, failure is a state, restart/flush recovery, supersede, carry-over).

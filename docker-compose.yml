@@ -35,6 +35,20 @@ services:
             timeout: 3s
             retries: 10
 
+    # Applies migrations and seeds v1 of each fixture, then exits. api waits for it to succeed.
+    migrate:
+        build:
+            context: .
+            target: migrate
+            args:
+                APP: "@app/db"
+        environment:
+            DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-lomi-pdf-extractor}
+        depends_on:
+            postgres:
+                condition: service_healthy
+        restart: "no"
+
     api:
         build:
             context: .
@@ -50,8 +64,8 @@ services:
         ports:
             - "${API_PORT:-4000}:4000"
         depends_on:
-            postgres:
-                condition: service_healthy
+            migrate:
+                condition: service_completed_successfully
             redis:
                 condition: service_healthy
         healthcheck:
@@ -59,6 +73,31 @@ services:
             interval: 5s
             timeout: 3s
             retries: 10
+
+    # BullMQ consumer + reconciler (on boot and every 30 s). Needs GEMINI_API_KEY in the root .env; without it the
+    # worker exits at boot with a clear message and the rest of the stack still runs.
+    worker:
+        build:
+            context: .
+            target: worker
+            args:
+                APP: worker
+        environment:
+            NODE_ENV: production
+            LOG_LEVEL: info
+            DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-lomi-pdf-extractor}
+            REDIS_URL: redis://redis:6379
+            GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+            GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+            LEASE_SECONDS: ${LEASE_SECONDS:-120}
+            MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
+            WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+        depends_on:
+            migrate:
+                condition: service_completed_successfully
+            redis:
+                condition: service_healthy
+        restart: unless-stopped
 
     web:
         build:

@@ -12,7 +12,8 @@ Implementation details are in [LLD.md](./LLD.md).
 - UI: Next.js 16 (app router, client components) + TanStack Query + CSS Modules
 - DB: Postgres 17 + Prisma 7 (pinned, see below)
 - Queue: BullMQ on Redis 8
-- LLM: Gemini (flash), structured JSON output, temperature 0. Model name comes from `GEMINI_MODEL`
+- LLM: Gemini (`gemini-3.5-flash-lite` by default), structured JSON output, temperature 0. Model name comes from
+  `GEMINI_MODEL`
 - PDF parsing: unpdf
 - Monorepo: Turborepo + pnpm workspaces
 - Logging: pino. Tests: Vitest (+ Playwright for the UI)
@@ -58,7 +59,8 @@ postgres says isn't done yet.
 ```
 repo/
   CLAUDE.md               repo-wide agent rules, imports the two below
-  README.md
+  README.md               onboarding: run it, layout, schema, decisions
+  BRIEF.md                the assignment
   fixtures/               as provided, read by the seed
   apps/
     api/                  express: routes, validation, error mapping. Thin. (CLAUDE.md: backend rules)

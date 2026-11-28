@@ -1,16 +1,46 @@
+import { createBullmqJobQueue } from "@app/adapters/bullmq";
+import {
+    createDocumentsService,
+    createReviewsService,
+    type DocumentsService,
+    type JobQueue,
+    type ReviewsService,
+} from "@app/core";
+import { createDb, type Db } from "@app/db";
 import type { Logger } from "pino";
 import type { Config } from "@/config";
 import { createLogger } from "@/logger";
 
-/** Composition root: everything the routes need, built once. Core services get wired in here as they land. */
+/** Composition root: db client + adapters -> core services, built once. */
 export interface Container {
     config: Config;
     logger: Logger;
+    db: Db;
+    documents: DocumentsService;
+    reviews: ReviewsService;
+    /** Releases connections on shutdown. */
+    close(): Promise<void>;
 }
 
-export function createContainer(config: Config): Container {
+/** Tests swap adapters (an in-memory queue) without touching the rest of the wiring. */
+export interface ContainerOverrides {
+    queue?: JobQueue;
+}
+
+export function createContainer(config: Config, overrides: ContainerOverrides = {}): Container {
+    const logger = createLogger(config);
+    // The pg pool and the Redis client connect lazily, so building the container never blocks.
+    const db = createDb(config.DATABASE_URL);
+    const queue = overrides.queue ?? createBullmqJobQueue(config.REDIS_URL);
     return {
         config,
-        logger: createLogger(config),
+        logger,
+        db,
+        documents: createDocumentsService({ db, queue, logger }),
+        reviews: createReviewsService({ db }),
+        close: async () => {
+            await queue.close();
+            await db.$disconnect();
+        },
     };
 }
